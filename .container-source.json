@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "distribution": "Debian",
+  "upstream": "https://github.com/debuerreotype/debuerreotype.git",
+  "ref": "master",
+  "revision": "3810b6ea2f2921943bd98a65b7e1df5e466f5c31"
+}

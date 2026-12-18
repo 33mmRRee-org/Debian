@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+thisDir="$(dirname "$(readlink -vf "$BASH_SOURCE")")"
+source "$thisDir/.constants.sh" \
+	--flags 'exclude:' \
+	--flags 'include-dev' \
+	-- \
+	'[--include-dev] <target-dir> <target-tar>' \
+	'rootfs rootfs.tar'
+
+eval "$dgetopt"
+excludes=()
+includeDev=
+while true; do
+	flag="$1"; shift
+	dgetopt-case "$flag"
+	case "$flag" in
+		--exclude) excludes+=( "$1" ); shift ;;
+		--include-dev) includeDev=1 ;;
+		--) break ;;
+		*) eusage "unknown flag '$flag'" ;;
+	esac
+done
+
+targetDir="${1:-}"; shift || eusage 'missing target-dir'
+[ -n "$targetDir" ]
+targetTar="${1:-}"; shift || eusage 'missing target-tar'
+[ -n "$targetTar" ]
+
+epoch="$(< "$targetDir/debuerreotype-epoch")"
+[ -n "$epoch" ]
+
+aptVersion="$("$thisDir/.apt-version.sh" "$targetDir")"
+if dpkg --compare-versions "$aptVersion" '>=' '0.8~'; then
+	# if APT is new enough to auto-recreate "partial" directories, let it
+	# (https://salsa.debian.org/apt-team/apt/commit/1cd1c398d18b78f4aa9d882a5de5385f4538e0be)
+	excludes+=(
+		'./var/cache/apt/**'
+		'./var/state/apt/lists/**'
+	)
+	if dpkg --compare-versions "$aptVersion" '>=' '2.7.8~'; then
+		# do what "apt-get dist-clean" does (without modifying the rootfs): remove everything from "lists" *except* the "Release" files, which APT uses to refuse going back in time on the next "apt-get update"
+		# https://salsa.debian.org/apt-team/apt/-/commit/b3a430029360800e1b2cb6dfc385c5182f74fcb8
+		# (tar excludes cannot be negated, so we have to list what to exclude)
+		listExcludes="$(
+			cd "$targetDir"
+			find ./var/lib/apt/lists -mindepth 1 -maxdepth 1 \
+				-not -name '*_InRelease' \
+				-not -name '*_Release' \
+				-not -name '*_Release.gpg'
+		)"
+		while IFS= read -r listExclude; do
+			[ -z "$listExclude" ] || excludes+=( "$listExclude" )
+		done <<<"$listExcludes"
+	else
+		excludes+=( './var/lib/apt/lists/**' )
+	fi
+else
+	# otherwise, targeted exclusions to get rid of everything except "/var/cache/apt/archives/partial" and "/var/lib/apt/lists/partial"
+	excludes+=(
+		'./var/cache/apt/*.bin'
+		'./var/cache/apt/archives/*.deb'
+		'./var/cache/apt/archives/lock'
+		'./var/lib/apt/lists/*Packages*'
+		'./var/lib/apt/lists/*Release*'
+		'./var/lib/apt/lists/lock'
+		# https://salsa.debian.org/apt-team/apt/commit/5555ef9850b7e66aa02d39bb7d624fdf3e43edb2 (APT 0.9.14 removed support for /var/state/apt)
+		'./var/state/apt/lists/*Packages*'
+		'./var/state/apt/lists/*Release*'
+		'./var/state/apt/lists/lock'
+	)
+fi
+
+"$thisDir/debuerreotype-fixup" "$targetDir"
+
+tarArgs=(
+	--create
+	--file "$targetTar"
+	--auto-compress
+	--directory "$targetDir"
+	--exclude-from "$thisDir/.tar-exclude"
+)
+if [ -z "$includeDev" ]; then
+	excludes+=( './dev/**' )
+fi
+for exclude in "${excludes[@]}"; do
+	tarArgs+=( --exclude "$exclude" )
+done
+tarArgs+=(
+	--numeric-owner
+	--transform 's,^./,,'
+	--sort name
+	.
+)
+
+tar "${tarArgs[@]}"
+
+touch --no-dereference --date="@$epoch" "$targetTar"
